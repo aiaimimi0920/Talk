@@ -15,6 +15,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
 
+#[cfg(feature = "latency-probe")]
+mod latency_probe;
+
 const MAX_OFFLINE_WAV_DURATION_SECONDS: u64 = 10 * 60;
 const MAX_ONLINE_TAIL_PADDING_MS: u32 = 2_000;
 // Two seconds at 384 kHz. This keeps a malformed local sample-rate setting from
@@ -724,6 +727,10 @@ trait LocalStreamingAsrEngine: Send + Sync {
 trait LocalStreamingAsrSession {
     fn accept_pcm_i16_le(&mut self, pcm: &[u8]) -> Result<Option<LocalAsrText>>;
     fn finish(&mut self) -> Result<LocalAsrText>;
+    #[cfg(feature = "latency-probe")]
+    fn take_partial_probe(&mut self) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -849,11 +856,15 @@ impl LocalStreamingAsrEngine for SherpaOnlineEngine {
             endpoint_reset: self.config.endpoint_reset,
             committed_prefix: String::new(),
             tail_padding_samples,
+            #[cfg(feature = "latency-probe")]
+            first_partial_probe: latency_probe::FirstPartialProbe::default(),
         }))
     }
 }
 
 struct SherpaOnlineSession {
+    #[cfg(feature = "latency-probe")]
+    first_partial_probe: latency_probe::FirstPartialProbe,
     recognizer: Arc<sherpa_onnx::OnlineRecognizer>,
     stream: sherpa_onnx::OnlineStream,
     sample_rate_hz: u32,
@@ -893,7 +904,11 @@ fn combine_committed_and_segment(committed_prefix: &str, segment_text: &str) -> 
 impl SherpaOnlineSession {
     fn decode_ready(&mut self) {
         while self.recognizer.is_ready(&self.stream) {
+            #[cfg(feature = "latency-probe")]
+            self.first_partial_probe.decode_start();
             self.recognizer.decode(&self.stream);
+            #[cfg(feature = "latency-probe")]
+            self.first_partial_probe.decode_end();
         }
     }
 
@@ -914,7 +929,14 @@ impl SherpaOnlineSession {
 }
 
 impl LocalStreamingAsrSession for SherpaOnlineSession {
+    #[cfg(feature = "latency-probe")]
+    fn take_partial_probe(&mut self) -> Option<serde_json::Value> {
+        self.first_partial_probe.take_report()
+    }
+
     fn accept_pcm_i16_le(&mut self, pcm: &[u8]) -> Result<Option<LocalAsrText>> {
+        #[cfg(feature = "latency-probe")]
+        self.first_partial_probe.input(pcm.len() / 2);
         pcm_i16_le_to_f32_into(pcm, &mut self.sample_scratch)?;
         if self.sample_scratch.is_empty() {
             return Ok(None);
@@ -935,6 +957,8 @@ impl LocalStreamingAsrSession for SherpaOnlineSession {
         let Some(text) = self.accumulated_text() else {
             return Ok(None);
         };
+        #[cfg(feature = "latency-probe")]
+        self.first_partial_probe.result(&text);
         if text == self.last_text {
             return Ok(None);
         }
@@ -1101,17 +1125,23 @@ async fn handle_connection(
                 session.audio_chunks = session.audio_chunks.saturating_add(1);
                 session.last_sequence = Some(sequence);
                 if let Some(partial) = partial_to_send {
+                    let frame = json!({
+                        "type": "partial",
+                        "session_id": &session.session_id,
+                        "segment_id": partial.segment_id,
+                        "text": partial.text
+                    });
+                    #[cfg(feature = "latency-probe")]
+                    let frame = {
+                        let mut frame = frame;
+                        if let Some(probe) = session.asr_session.take_partial_probe() {
+                            frame["latency_probe"] = probe;
+                            frame["latency_probe"]["sequence"] = json!(sequence);
+                        }
+                        frame
+                    };
                     websocket
-                        .send(Message::Text(
-                            json!({
-                                "type": "partial",
-                                "session_id": &session.session_id,
-                                "segment_id": partial.segment_id,
-                                "text": partial.text
-                            })
-                            .to_string()
-                            .into(),
-                        ))
+                        .send(Message::Text(frame.to_string().into()))
                         .await?;
                 }
             }

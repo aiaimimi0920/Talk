@@ -110,6 +110,21 @@ contiguous. `pcm_base64` is raw PCM bytes, not WAV.
 }
 ```
 
+Engineering builds of `talk-local-asr-sherpa` may opt into the Windows-only
+`latency-probe` Cargo feature. This attaches `latency_probe` metadata to the
+first nonempty online `partial`: input sample count, audio sequence, decode
+start/end, first result, and `QueryPerformanceCounter` frequency/counters.
+There are no extra messages or per-frame log writes. Default/product builds
+do not enable the feature. Consumers must not use these diagnostic fields as
+transcript content or assume that a normal worker provides them.
+
+The probe measures the existing `get_result()` observation after decoding,
+not the time a token is internally generated inside the native inference call.
+Keep the same native DLLs, model files, framing and finalization parameters in
+both variants. In particular, older installed workers may not implement the
+current 300 ms `online-tail-padding-ms` default; explicitly use 0 in a matching
+measurement build rather than silently changing the baseline transcript.
+
 ### final
 
 ```json

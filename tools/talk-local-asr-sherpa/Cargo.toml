@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Engineering-only timestamps; not enabled in the installed/product worker.
+latency-probe = []
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
